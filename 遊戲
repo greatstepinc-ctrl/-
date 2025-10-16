@@ -1,0 +1,904 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>簡單射擊遊戲 - Prototype</title>
+<style>
+  html,body{height:100%;margin:0;font-family:Arial,Heiti,"Noto Sans TC";}
+  #gameWrap{display:flex;flex-direction:column;height:100%;}
+  header{background:#111;color:#fff;padding:8px 12px;display:flex;align-items:center;justify-content:space-between;}
+  header .title{font-weight:700}
+  #hud{display:flex;gap:12px;align-items:center}
+  #canvasWrap{flex:1;position:relative;background:#0a0a12;}
+  canvas{display:block;width:100%;height:100%;}
+  #overlay{position:absolute;left:0;top:0;right:0;bottom:0;pointer-events:none;display:flex;align-items:center;justify-content:center;}
+  #menu{background:rgba(0,0,0,0.6);color:#fff;padding:18px;border-radius:10px;text-align:center;pointer-events:auto;}
+  #controlsMobile{position:absolute;left:0;bottom:10px;right:0;display:flex;justify-content:center;gap:10px;pointer-events:auto}
+  .btnMobile{background:rgba(255,255,255,0.08);backdrop-filter:blur(2px);border:1px solid rgba(255,255,255,0.05);color:#fff;padding:12px;border-radius:10px;min-width:60px;text-align:center;user-select:none}
+  .small{font-size:12px;opacity:0.9}
+  footer{background:#0e0e12;color:#aaa;padding:6px 12px;font-size:13px;text-align:center}
+  button{cursor:pointer}
+</style>
+</head>
+<body>
+<div id="gameWrap">
+  <header>
+    <div class="title">天空突擊 — 簡易射擊原型</div>
+    <div id="hud">
+      <div id="score">分數：0</div>
+      <div id="lives">生命：3</div>
+      <div id="level" class="small">關卡：1</div>
+      <button id="pauseBtn">暫停</button>
+      <button id="restartBtn">重玩</button>
+    </div>
+  </header>
+
+  <div id="canvasWrap">
+    <canvas id="gameCanvas"></canvas>
+
+    <div id="overlay" aria-hidden="true">
+      <div id="menu" style="display:none">
+        <h2 id="menuTitle">遊戲暫停</h2>
+        <p id="menuText">按「重新開始」或按空白鍵繼續。</p>
+        <div style="margin-top:10px">
+          <button id="menuResume">繼續</button>
+          <button id="menuToRestart">重新開始</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- mobile controls -->
+    <div id="controlsMobile" style="display:none">
+      <div class="btnMobile" id="leftBtn">◀</div>
+      <div class="btnMobile" id="shootBtn">射擊</div>
+      <div class="btnMobile" id="rightBtn">▶</div>
+    </div>
+
+  </div>
+
+  <footer>控制：A / ← 向左，D / → 向右，空白鍵 射擊。手機請使用下方按鈕。</footer>
+</div>
+
+<script>
+/* --- 基本設定 --- */
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+let W=800, H=600;
+function resizeCanvas(){
+  // 保持畫面比例，但讓 canvas 對應實際畫素以避免模糊
+  const wrap = canvas.parentElement;
+  W = wrap.clientWidth;
+  H = wrap.clientHeight;
+  canvas.width = Math.floor(W * devicePixelRatio);
+  canvas.height = Math.floor(H * devicePixelRatio);
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);
+}
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+
+/* --- 遊戲狀態 --- */
+let keys = {};
+let touchState = {left:false,right:false,shoot:false};
+let bullets = [];
+let enemies = [];
+let particles = [];
+let score = 0;
+let lives = 3;
+let level = 1;
+let spawnTimer = 0;
+let spawnInterval = 1200; // ms
+let lastTime = performance.now();
+let paused = false;
+let gameOver = false;
+
+/* --- 音效（簡單 WebAudio） --- */
+const AudioCtx = window.AudioContext || window.webkitAudioContext;
+let audioCtx;
+function playBeep(freq=440, time=0.06, type='sine'){
+  try{
+    audioCtx = audioCtx || new AudioCtx();
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type; o.frequency.value = freq;
+    g.gain.value = 0.08;
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start();
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + time);
+    o.stop(audioCtx.currentTime + time + 0.01);
+  }catch(e){}
+}
+
+/* --- 玩家 --- */
+const player = {
+  x: 0.5, // relative 0..1 horizontally
+  y: 0.9, // relative 0..1 vertically
+  w: 36,
+  h: 28,
+  speed: 380, // px/s
+  shootCooldown: 0,
+  shootDelay: 200 // ms
+};
+
+function playerToPixels(){
+  return {x: player.x * W, y: player.y * H};
+}
+
+/* --- 子彈 --- */
+function spawnBullet(x,y,vy=-700){
+  bullets.push({x,y,w:6,h:12,vy});
+  playBeep(900,0.03,'square');
+}
+
+/* --- 敵人 --- */
+function spawnEnemy(){
+  const ex = Math.random() * (W-40) + 20;
+  const size = 18 + Math.random()*22;
+  const speed = 50 + Math.random()*110 + (level-1)*10;
+  const type = Math.random() < 0.12 ? 'fast' : Math.random() < 0.08 ? 'big' : 'normal';
+  enemies.push({x:ex,y:-size,r:size,vy:speed,type,hp: type==='big'?3:1});
+}
+
+/* --- 粒子效果 --- */
+function spawnParticles(x,y,color,amount=12){
+  for(let i=0;i<amount;i++){
+    particles.push({
+      x,y,
+      vx:(Math.random()-0.5)*350,
+      vy:(Math.random()-0.8)*250,
+      life:400+Math.random()*600,
+      age:0,
+      size:1+Math.random()*3,
+      color
+    });
+  }
+}
+
+/* --- 碰撞 --- */
+function rectCircleCollide(rx,ry,rw,rh,cx,cy,cr){
+  // 最簡單的矩形與圓碰撞偵測
+  const closestX = Math.max(rx, Math.min(cx, rx+rw));
+  const closestY = Math.max(ry, Math.min(cy, ry+rh));
+  const dx = cx - closestX;
+  const dy = cy - closestY;
+  return (dx*dx + dy*dy) <= cr*cr;
+}
+
+/* --- 更新與繪製 --- */
+function update(dt){
+  if(paused || gameOver) return;
+
+  // player move
+  const pxys = playerToPixels();
+  let moveX = 0;
+  if(keys['ArrowLeft'] || keys['a'] || touchState.left) moveX -= 1;
+  if(keys['ArrowRight'] || keys['d'] || touchState.right) moveX += 1;
+  pxys.x += moveX * player.speed * dt;
+  // clamp
+  pxys.x = Math.max(16, Math.min(W-16, pxys.x));
+  player.x = pxys.x / W;
+
+  // shooting
+  player.shootCooldown -= dt*1000;
+  if((keys[' '] || keys['Spacebar'] || touchState.shoot) && player.shootCooldown <= 0){
+    const pos = playerToPixels();
+    spawnBullet(pos.x-3, pos.y-24, -720);
+    player.shootCooldown = player.shootDelay;
+  }
+
+  // bullets
+  for(let i=bullets.length-1;i>=0;i--){
+    const b = bullets[i];
+    b.y += b.vy * dt;
+    if(b.y + b.h < -20 || b.y > H + 20) bullets.splice(i,1);
+  }
+
+  // enemies
+  spawnTimer += dt*1000;
+  let interval = Math.max(350, spawnInterval - (level-1)*80);
+  if(spawnTimer > interval){
+    spawnTimer = 0;
+    spawnEnemy();
+  }
+  for(let i=enemies.length-1;i>=0;i--){
+    const e = enemies[i];
+    e.y += e.vy * dt;
+    // if pass bottom
+    if(e.y - e.r > H + 30){
+      enemies.splice(i,1);
+      lives--;
+      playBeep(120,0.15,'sine');
+      spawnParticles(Math.random()*W, H-20, 'orange', 8);
+      if(lives<=0) endGame();
+      continue;
+    }
+    // bullet collisions
+    for(let j=bullets.length-1;j>=0;j--){
+      const b = bullets[j];
+      if(rectCircleCollide(b.x,b.y,b.w,b.h, e.x, e.y, e.r)){
+        bullets.splice(j,1);
+        e.hp -= 1;
+        spawnParticles(e.x, e.y, 'yellow', 8);
+        if(e.hp <= 0){
+          // reward
+          score += (e.type==='big'?60: (e.type==='fast'?30:10));
+          playBeep(260 + Math.random()*300, 0.09, 'triangle');
+          enemies.splice(i,1);
+        } else {
+          playBeep(480,0.04,'sine');
+        }
+        break;
+      }
+    }
+    // player collision
+    const ppos = playerToPixels();
+    const pw = player.w, ph = player.h;
+    if(rectCircleCollide(ppos.x - pw/2, ppos.y - ph/2, pw, ph, e.x, e.y, e.r)){
+      // hit!
+      enemies.splice(i,1);
+      lives--;
+      spawnParticles(ppos.x, ppos.y, 'red', 18);
+      playBeep(160,0.18,'sawtooth');
+      if(lives<=0) endGame();
+    }
+  }
+
+  // particles
+  for(let i=particles.length-1;i>=0;i--){
+    const p = particles[i];
+    p.age += dt*1000;
+    if(p.age >= p.life) { particles.splice(i,1); continue; }
+    p.vy += 700 * dt; // gravity
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+  }
+
+  // difficulty bump by score
+  if(score > level * 200){
+    level++;
+    spawnInterval = Math.max(350, spawnInterval - 120);
+    playBeep(840,0.12,'sine');
+  }
+
+  // update HUD
+  document.getElementById('score').innerText = '分數：' + score;
+  document.getElementById('lives').innerText = '生命：' + lives;
+  document.getElementById('level').innerText = '關卡：' + level;
+}
+
+function draw(){
+  // 背景
+  ctx.fillStyle = '#071022';
+  ctx.fillRect(0,0,W,H);
+
+  // 星星背景
+  for(let i=0;i<60;i++){
+    ctx.fillStyle = i%7===0? '#9bb7ff':'#6b88ff';
+    const sx = (i*37)%W;
+    const sy = (i*73)%H;
+    ctx.globalAlpha = 0.06 + (i%5)/30;
+    ctx.fillRect(sx,sy,1,1);
+  }
+  ctx.globalAlpha = 1;
+
+  // player (triangle)
+  const p = playerToPixels();
+  ctx.save();
+  ctx.translate(p.x, p.y);
+  // body
+  ctx.beginPath();
+  ctx.moveTo(0, -player.h/2);
+  ctx.lineTo(player.w/2, player.h/2);
+  ctx.lineTo(-player.w/2, player.h/2);
+  ctx.closePath();
+  ctx.fillStyle = '#a3e1ff';
+  ctx.fill();
+  // cockpit
+  ctx.beginPath();
+  ctx.arc(0,0,6,0,Math.PI*2);
+  ctx.fillStyle = '#0a1f2a';
+  ctx.fill();
+  ctx.restore();
+
+  // bullets
+  ctx.fillStyle = '#ffd57f';
+  bullets.forEach(b=>{
+    ctx.fillRect(b.x, b.y, b.w, b.h);
+  });
+
+  // enemies
+  enemies.forEach(e=>{
+    ctx.beginPath();
+    ctx.arc(e.x, e.y, e.r, 0, Math.PI*2);
+    if(e.type === 'fast') ctx.fillStyle = '#ff8b8b';
+    else if(e.type === 'big') ctx.fillStyle = '#ffcf6b';
+    else ctx.fillStyle = '#cdaaff';
+    ctx.fill();
+    // eyes/mark
+    ctx.fillStyle = 'rgba(0,0,0,0.2)';
+    ctx.fillRect(e.x-2, e.y-6,4,6);
+  });
+
+  // particles
+  particles.forEach(p=>{
+    ctx.globalAlpha = 1 - (p.age / p.life);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x, p.y, p.size, p.size);
+    ctx.globalAlpha = 1;
+  });
+
+  // HUD overlay small
+  ctx.fillStyle = 'rgba(255,255,255,0.03)';
+  ctx.fillRect(0, H-40, W, 40);
+}
+
+/* --- 主迴圈 --- */
+function loop(now){
+  const dt = Math.min(0.05, (now - lastTime) / 1000);
+  lastTime = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+/* --- 鍵盤事件 --- */
+window.addEventListener('keydown', (e)=>{
+  keys[e.key] = true;
+  // resume audio context on first user action (mobile)
+  if(audioCtx && audioCtx.state === 'suspended'){ audioCtx.resume().catch(()=>{}); }
+  if(e.key === ' ' || e.code === 'Space') e.preventDefault();
+  if(e.key === 'p') togglePause();
+  if(gameOver && e.key === 'r'){ restart(); }
+});
+window.addEventListener('keyup', (e)=>{ keys[e.key] = false; });
+
+/* --- 暫停 / 重玩 --- */
+const overlay = document.getElementById('overlay');
+const menu = document.getElementById('menu');
+function showMenu(title='遊戲暫停',text='按繼續或重新開始'){
+  paused = true;
+  menu.style.display = 'block';
+  overlay.style.pointerEvents = 'auto';
+  document.getElementById('menuTitle').innerText = title;
+  document.getElementById('menuText').innerText = text;
+}
+function hideMenu(){ paused = false; menu.style.display = 'none'; overlay.style.pointerEvents = 'none'; }
+document.getElementById('pauseBtn').addEventListener('click', ()=>{ if(!gameOver) togglePause(); });
+document.getElementById('menuResume').addEventListener('click', ()=>{ hideMenu(); });
+document.getElementById('menuToRestart').addEventListener('click', ()=>{ restart(); });
+document.getElementById('restartBtn').addEventListener('click', ()=>{ restart(); });
+
+function togglePause(){
+  if(gameOver) return;
+  paused = !paused;
+  if(paused) showMenu('遊戲暫停','按繼續或重新開始');
+  else hideMenu();
+}
+
+/* --- 結束與重開 --- */
+function endGame(){
+  gameOver = true;
+  paused = true;
+  showMenu('遊戲結束','你的分數：' + score);
+}
+function restart(){
+  bullets = []; enemies = []; particles = [];
+  score = 0; lives = 3; level = 1; spawnInterval = 1200; spawnTimer = 0;
+  gameOver = false; paused = false;
+  hideMenu();
+}
+
+/* --- 手機觸控 UI --- */
+function enableMobileControlsIfNeeded(){
+  const ctrl = document.getElementById('controlsMobile');
+  if(window.matchMedia && window.matchMedia('(pointer:coarse)').matches){
+    ctrl.style.display = 'flex';
+  } else {
+    // 若螢幕窄小也顯示
+    if(window.innerWidth <= 700) ctrl.style.display = 'flex';
+    else ctrl.style.display = 'none';
+  }
+
+  ['leftBtn','rightBtn','shootBtn'].forEach(id=>{
+    const el = document.getElementById(id);
+    if(!el) return;
+    el.addEventListener('touchstart', (e)=>{
+      e.preventDefault();
+      if(id === 'leftBtn') touchState.left = true;
+      if(id === 'rightBtn') touchState.right = true;
+      if(id === 'shootBtn') touchState.shoot = true;
+    }, {passive:false});
+    el.addEventListener('touchend',(e)=>{
+      e.preventDefault();
+      if(id === 'leftBtn') touchState.left = false;
+      if(id === 'rightBtn') touchState.right = false;
+      if(id === 'shootBtn') touchState.shoot = false;
+    }, {passive:false});
+    // mouse fallback
+    el.addEventListener('mousedown',(e)=>{ if(id === 'leftBtn') touchState.left = true; if(id === 'rightBtn') touchState.right = true; if(id === 'shootBtn') touchState.shoot = true; });
+    el.addEventListener('mouseup',(e)=>{ if(id === 'leftBtn') touchState.left = false; if(id === 'rightBtn') touchState.right = false; if(id === 'shootBtn') touchState.shoot = false; });
+  });
+}
+enableMobileControlsIfNeeded();
+window.addEventListener('resize', enableMobileControlsIfNeeded);
+
+/* --- 滑鼠射擊 --- */
+canvas.addEventListener('click', (e)=>{
+  const rect = canvas.getBoundingClientRect();
+  const cx = (e.clientX - rect.left);
+  const cy = (e.clientY - rect.top);
+  const p = playerToPixels();
+  // 直接朝上射，或可改成朝點擊方向（這裡維持簡單）
+  spawnBullet(p.x-3, p.y-24, -720);
+});
+
+/* --- 小提示: 可擴充的地方 --- */
+/*
+  - 加入道具（補血、爆炸彈、連發）
+  - 多種敵人 AI（橫移、追蹤、射擊）
+  - 關卡背景、波次、boss
+  - 分數排名（localStorage）
+  - 美術、音樂、關卡編輯器
+*/
+
+/* 開始音效 */
+playBeep(660,0.06,'sine');
+
+</script>
+</body>
+</html>
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>簡單射擊遊戲 - Prototype</title>
+<style>
+  html,body{height:100%;margin:0;font-family:Arial,Heiti,"Noto Sans TC";}
+  #gameWrap{display:flex;flex-direction:column;height:100%;}
+  header{background:#111;color:#fff;padding:8px 12px;display:flex;align-items:center;justify-content:space-between;}
+  header .title{font-weight:700}
+  #hud{display:flex;gap:12px;align-items:center}
+  #canvasWrap{flex:1;position:relative;background:#0a0a12;}
+  canvas{display:block;width:100%;height:100%;}
+  #overlay{position:absolute;left:0;top:0;right:0;bottom:0;pointer-events:none;display:flex;align-items:center;justify-content:center;}
+  #menu{background:rgba(0,0,0,0.6);color:#fff;padding:18px;border-radius:10px;text-align:center;pointer-events:auto;}
+  #controlsMobile{position:absolute;left:0;bottom:10px;right:0;display:flex;justify-content:center;gap:10px;pointer-events:auto}
+  .btnMobile{background:rgba(255,255,255,0.08);backdrop-filter:blur(2px);border:1px solid rgba(255,255,255,0.05);color:#fff;padding:12px;border-radius:10px;min-width:60px;text-align:center;user-select:none}
+  .small{font-size:12px;opacity:0.9}
+  footer{background:#0e0e12;color:#aaa;padding:6px 12px;font-size:13px;text-align:center}
+  button{cursor:pointer}
+</style>
+</head>
+<body>
+<div id="gameWrap">
+  <header>
+    <div class="title">天空突擊 — 簡易射擊原型</div>
+    <div id="hud">
+      <div id="score">分數：0</div>
+      <div id="lives">生命：3</div>
+      <div id="level" class="small">關卡：1</div>
+      <button id="pauseBtn">暫停</button>
+      <button id="restartBtn">重玩</button>
+    </div>
+  </header>
+
+  <div id="canvasWrap">
+    <canvas id="gameCanvas"></canvas>
+
+    <div id="overlay" aria-hidden="true">
+      <div id="menu" style="display:none">
+        <h2 id="menuTitle">遊戲暫停</h2>
+        <p id="menuText">按「重新開始」或按空白鍵繼續。</p>
+        <div style="margin-top:10px">
+          <button id="menuResume">繼續</button>
+          <button id="menuToRestart">重新開始</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- mobile controls -->
+    <div id="controlsMobile" style="display:none">
+      <div class="btnMobile" id="leftBtn">◀</div>
+      <div class="btnMobile" id="shootBtn">射擊</div>
+      <div class="btnMobile" id="rightBtn">▶</div>
+    </div>
+
+  </div>
+
+  <footer>控制：A / ← 向左，D / → 向右，空白鍵 射擊。手機請使用下方按鈕。</footer>
+</div>
+
+<script>
+/* --- 基本設定 --- */
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+let W=800, H=600;
+function resizeCanvas(){
+  // 保持畫面比例，但讓 canvas 對應實際畫素以避免模糊
+  const wrap = canvas.parentElement;
+  W = wrap.clientWidth;
+  H = wrap.clientHeight;
+  canvas.width = Math.floor(W * devicePixelRatio);
+  canvas.height = Math.floor(H * devicePixelRatio);
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);
+}
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+
+/* --- 遊戲狀態 --- */
+let keys = {};
+let touchState = {left:false,right:false,shoot:false};
+let bullets = [];
+let enemies = [];
+let particles = [];
+let score = 0;
+let lives = 3;
+let level = 1;
+let spawnTimer = 0;
+let spawnInterval = 1200; // ms
+let lastTime = performance.now();
+let paused = false;
+let gameOver = false;
+
+/* --- 音效（簡單 WebAudio） --- */
+const AudioCtx = window.AudioContext || window.webkitAudioContext;
+let audioCtx;
+function playBeep(freq=440, time=0.06, type='sine'){
+  try{
+    audioCtx = audioCtx || new AudioCtx();
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type; o.frequency.value = freq;
+    g.gain.value = 0.08;
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start();
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + time);
+    o.stop(audioCtx.currentTime + time + 0.01);
+  }catch(e){}
+}
+
+/* --- 玩家 --- */
+const player = {
+  x: 0.5, // relative 0..1 horizontally
+  y: 0.9, // relative 0..1 vertically
+  w: 36,
+  h: 28,
+  speed: 380, // px/s
+  shootCooldown: 0,
+  shootDelay: 200 // ms
+};
+
+function playerToPixels(){
+  return {x: player.x * W, y: player.y * H};
+}
+
+/* --- 子彈 --- */
+function spawnBullet(x,y,vy=-700){
+  bullets.push({x,y,w:6,h:12,vy});
+  playBeep(900,0.03,'square');
+}
+
+/* --- 敵人 --- */
+function spawnEnemy(){
+  const ex = Math.random() * (W-40) + 20;
+  const size = 18 + Math.random()*22;
+  const speed = 50 + Math.random()*110 + (level-1)*10;
+  const type = Math.random() < 0.12 ? 'fast' : Math.random() < 0.08 ? 'big' : 'normal';
+  enemies.push({x:ex,y:-size,r:size,vy:speed,type,hp: type==='big'?3:1});
+}
+
+/* --- 粒子效果 --- */
+function spawnParticles(x,y,color,amount=12){
+  for(let i=0;i<amount;i++){
+    particles.push({
+      x,y,
+      vx:(Math.random()-0.5)*350,
+      vy:(Math.random()-0.8)*250,
+      life:400+Math.random()*600,
+      age:0,
+      size:1+Math.random()*3,
+      color
+    });
+  }
+}
+
+/* --- 碰撞 --- */
+function rectCircleCollide(rx,ry,rw,rh,cx,cy,cr){
+  // 最簡單的矩形與圓碰撞偵測
+  const closestX = Math.max(rx, Math.min(cx, rx+rw));
+  const closestY = Math.max(ry, Math.min(cy, ry+rh));
+  const dx = cx - closestX;
+  const dy = cy - closestY;
+  return (dx*dx + dy*dy) <= cr*cr;
+}
+
+/* --- 更新與繪製 --- */
+function update(dt){
+  if(paused || gameOver) return;
+
+  // player move
+  const pxys = playerToPixels();
+  let moveX = 0;
+  if(keys['ArrowLeft'] || keys['a'] || touchState.left) moveX -= 1;
+  if(keys['ArrowRight'] || keys['d'] || touchState.right) moveX += 1;
+  pxys.x += moveX * player.speed * dt;
+  // clamp
+  pxys.x = Math.max(16, Math.min(W-16, pxys.x));
+  player.x = pxys.x / W;
+
+  // shooting
+  player.shootCooldown -= dt*1000;
+  if((keys[' '] || keys['Spacebar'] || touchState.shoot) && player.shootCooldown <= 0){
+    const pos = playerToPixels();
+    spawnBullet(pos.x-3, pos.y-24, -720);
+    player.shootCooldown = player.shootDelay;
+  }
+
+  // bullets
+  for(let i=bullets.length-1;i>=0;i--){
+    const b = bullets[i];
+    b.y += b.vy * dt;
+    if(b.y + b.h < -20 || b.y > H + 20) bullets.splice(i,1);
+  }
+
+  // enemies
+  spawnTimer += dt*1000;
+  let interval = Math.max(350, spawnInterval - (level-1)*80);
+  if(spawnTimer > interval){
+    spawnTimer = 0;
+    spawnEnemy();
+  }
+  for(let i=enemies.length-1;i>=0;i--){
+    const e = enemies[i];
+    e.y += e.vy * dt;
+    // if pass bottom
+    if(e.y - e.r > H + 30){
+      enemies.splice(i,1);
+      lives--;
+      playBeep(120,0.15,'sine');
+      spawnParticles(Math.random()*W, H-20, 'orange', 8);
+      if(lives<=0) endGame();
+      continue;
+    }
+    // bullet collisions
+    for(let j=bullets.length-1;j>=0;j--){
+      const b = bullets[j];
+      if(rectCircleCollide(b.x,b.y,b.w,b.h, e.x, e.y, e.r)){
+        bullets.splice(j,1);
+        e.hp -= 1;
+        spawnParticles(e.x, e.y, 'yellow', 8);
+        if(e.hp <= 0){
+          // reward
+          score += (e.type==='big'?60: (e.type==='fast'?30:10));
+          playBeep(260 + Math.random()*300, 0.09, 'triangle');
+          enemies.splice(i,1);
+        } else {
+          playBeep(480,0.04,'sine');
+        }
+        break;
+      }
+    }
+    // player collision
+    const ppos = playerToPixels();
+    const pw = player.w, ph = player.h;
+    if(rectCircleCollide(ppos.x - pw/2, ppos.y - ph/2, pw, ph, e.x, e.y, e.r)){
+      // hit!
+      enemies.splice(i,1);
+      lives--;
+      spawnParticles(ppos.x, ppos.y, 'red', 18);
+      playBeep(160,0.18,'sawtooth');
+      if(lives<=0) endGame();
+    }
+  }
+
+  // particles
+  for(let i=particles.length-1;i>=0;i--){
+    const p = particles[i];
+    p.age += dt*1000;
+    if(p.age >= p.life) { particles.splice(i,1); continue; }
+    p.vy += 700 * dt; // gravity
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+  }
+
+  // difficulty bump by score
+  if(score > level * 200){
+    level++;
+    spawnInterval = Math.max(350, spawnInterval - 120);
+    playBeep(840,0.12,'sine');
+  }
+
+  // update HUD
+  document.getElementById('score').innerText = '分數：' + score;
+  document.getElementById('lives').innerText = '生命：' + lives;
+  document.getElementById('level').innerText = '關卡：' + level;
+}
+
+function draw(){
+  // 背景
+  ctx.fillStyle = '#071022';
+  ctx.fillRect(0,0,W,H);
+
+  // 星星背景
+  for(let i=0;i<60;i++){
+    ctx.fillStyle = i%7===0? '#9bb7ff':'#6b88ff';
+    const sx = (i*37)%W;
+    const sy = (i*73)%H;
+    ctx.globalAlpha = 0.06 + (i%5)/30;
+    ctx.fillRect(sx,sy,1,1);
+  }
+  ctx.globalAlpha = 1;
+
+  // player (triangle)
+  const p = playerToPixels();
+  ctx.save();
+  ctx.translate(p.x, p.y);
+  // body
+  ctx.beginPath();
+  ctx.moveTo(0, -player.h/2);
+  ctx.lineTo(player.w/2, player.h/2);
+  ctx.lineTo(-player.w/2, player.h/2);
+  ctx.closePath();
+  ctx.fillStyle = '#a3e1ff';
+  ctx.fill();
+  // cockpit
+  ctx.beginPath();
+  ctx.arc(0,0,6,0,Math.PI*2);
+  ctx.fillStyle = '#0a1f2a';
+  ctx.fill();
+  ctx.restore();
+
+  // bullets
+  ctx.fillStyle = '#ffd57f';
+  bullets.forEach(b=>{
+    ctx.fillRect(b.x, b.y, b.w, b.h);
+  });
+
+  // enemies
+  enemies.forEach(e=>{
+    ctx.beginPath();
+    ctx.arc(e.x, e.y, e.r, 0, Math.PI*2);
+    if(e.type === 'fast') ctx.fillStyle = '#ff8b8b';
+    else if(e.type === 'big') ctx.fillStyle = '#ffcf6b';
+    else ctx.fillStyle = '#cdaaff';
+    ctx.fill();
+    // eyes/mark
+    ctx.fillStyle = 'rgba(0,0,0,0.2)';
+    ctx.fillRect(e.x-2, e.y-6,4,6);
+  });
+
+  // particles
+  particles.forEach(p=>{
+    ctx.globalAlpha = 1 - (p.age / p.life);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x, p.y, p.size, p.size);
+    ctx.globalAlpha = 1;
+  });
+
+  // HUD overlay small
+  ctx.fillStyle = 'rgba(255,255,255,0.03)';
+  ctx.fillRect(0, H-40, W, 40);
+}
+
+/* --- 主迴圈 --- */
+function loop(now){
+  const dt = Math.min(0.05, (now - lastTime) / 1000);
+  lastTime = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+/* --- 鍵盤事件 --- */
+window.addEventListener('keydown', (e)=>{
+  keys[e.key] = true;
+  // resume audio context on first user action (mobile)
+  if(audioCtx && audioCtx.state === 'suspended'){ audioCtx.resume().catch(()=>{}); }
+  if(e.key === ' ' || e.code === 'Space') e.preventDefault();
+  if(e.key === 'p') togglePause();
+  if(gameOver && e.key === 'r'){ restart(); }
+});
+window.addEventListener('keyup', (e)=>{ keys[e.key] = false; });
+
+/* --- 暫停 / 重玩 --- */
+const overlay = document.getElementById('overlay');
+const menu = document.getElementById('menu');
+function showMenu(title='遊戲暫停',text='按繼續或重新開始'){
+  paused = true;
+  menu.style.display = 'block';
+  overlay.style.pointerEvents = 'auto';
+  document.getElementById('menuTitle').innerText = title;
+  document.getElementById('menuText').innerText = text;
+}
+function hideMenu(){ paused = false; menu.style.display = 'none'; overlay.style.pointerEvents = 'none'; }
+document.getElementById('pauseBtn').addEventListener('click', ()=>{ if(!gameOver) togglePause(); });
+document.getElementById('menuResume').addEventListener('click', ()=>{ hideMenu(); });
+document.getElementById('menuToRestart').addEventListener('click', ()=>{ restart(); });
+document.getElementById('restartBtn').addEventListener('click', ()=>{ restart(); });
+
+function togglePause(){
+  if(gameOver) return;
+  paused = !paused;
+  if(paused) showMenu('遊戲暫停','按繼續或重新開始');
+  else hideMenu();
+}
+
+/* --- 結束與重開 --- */
+function endGame(){
+  gameOver = true;
+  paused = true;
+  showMenu('遊戲結束','你的分數：' + score);
+}
+function restart(){
+  bullets = []; enemies = []; particles = [];
+  score = 0; lives = 3; level = 1; spawnInterval = 1200; spawnTimer = 0;
+  gameOver = false; paused = false;
+  hideMenu();
+}
+
+/* --- 手機觸控 UI --- */
+function enableMobileControlsIfNeeded(){
+  const ctrl = document.getElementById('controlsMobile');
+  if(window.matchMedia && window.matchMedia('(pointer:coarse)').matches){
+    ctrl.style.display = 'flex';
+  } else {
+    // 若螢幕窄小也顯示
+    if(window.innerWidth <= 700) ctrl.style.display = 'flex';
+    else ctrl.style.display = 'none';
+  }
+
+  ['leftBtn','rightBtn','shootBtn'].forEach(id=>{
+    const el = document.getElementById(id);
+    if(!el) return;
+    el.addEventListener('touchstart', (e)=>{
+      e.preventDefault();
+      if(id === 'leftBtn') touchState.left = true;
+      if(id === 'rightBtn') touchState.right = true;
+      if(id === 'shootBtn') touchState.shoot = true;
+    }, {passive:false});
+    el.addEventListener('touchend',(e)=>{
+      e.preventDefault();
+      if(id === 'leftBtn') touchState.left = false;
+      if(id === 'rightBtn') touchState.right = false;
+      if(id === 'shootBtn') touchState.shoot = false;
+    }, {passive:false});
+    // mouse fallback
+    el.addEventListener('mousedown',(e)=>{ if(id === 'leftBtn') touchState.left = true; if(id === 'rightBtn') touchState.right = true; if(id === 'shootBtn') touchState.shoot = true; });
+    el.addEventListener('mouseup',(e)=>{ if(id === 'leftBtn') touchState.left = false; if(id === 'rightBtn') touchState.right = false; if(id === 'shootBtn') touchState.shoot = false; });
+  });
+}
+enableMobileControlsIfNeeded();
+window.addEventListener('resize', enableMobileControlsIfNeeded);
+
+/* --- 滑鼠射擊 --- */
+canvas.addEventListener('click', (e)=>{
+  const rect = canvas.getBoundingClientRect();
+  const cx = (e.clientX - rect.left);
+  const cy = (e.clientY - rect.top);
+  const p = playerToPixels();
+  // 直接朝上射，或可改成朝點擊方向（這裡維持簡單）
+  spawnBullet(p.x-3, p.y-24, -720);
+});
+
+/* --- 小提示: 可擴充的地方 --- */
+/*
+  - 加入道具（補血、爆炸彈、連發）
+  - 多種敵人 AI（橫移、追蹤、射擊）
+  - 關卡背景、波次、boss
+  - 分數排名（localStorage）
+  - 美術、音樂、關卡編輯器
+*/
+
+/* 開始音效 */
+playBeep(660,0.06,'sine');
+
+</script>
+</body>
+</html>
